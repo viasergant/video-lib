@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from scanner.analysis.vision import LLaVAAnalyzer, _subsample
+from scanner.analysis.vision import LLaVAAnalyzer, GeminiAnalyzer, _subsample
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -267,3 +267,140 @@ class TestDescribeVideoOverall:
         images = call_kwargs["images"]
         assert images[0] == frames[0]
         assert images[-1] == frames[-1]
+
+
+# ---------------------------------------------------------------------------
+# GeminiAnalyzer
+# ---------------------------------------------------------------------------
+
+import base64 as _base64
+
+_VALID_B64 = _base64.b64encode(b"fake-jpeg-bytes").decode()
+_VALID_B64_2 = _base64.b64encode(b"another-frame").decode()
+
+
+def _make_gemini_client(response_text: str = "a description") -> MagicMock:
+    client = MagicMock()
+    client.generate_content.return_value = MagicMock(text=response_text)
+    return client
+
+
+def _make_gemini_analyzer(
+    client: MagicMock | None = None, model: str = "gemini-1.5-flash"
+) -> GeminiAnalyzer:
+    return GeminiAnalyzer(client=client or _make_gemini_client(), model=model)
+
+
+class TestGeminiAnalyzerDescribeFrame:
+    def test_returns_model_response(self):
+        client = _make_gemini_client("A red car on a highway.")
+        analyzer = _make_gemini_analyzer(client)
+
+        result = analyzer.describe_frame(_VALID_B64, "Describe this frame.")
+
+        assert result == "A red car on a highway."
+
+    def test_appends_frame_suffix_to_prompt(self):
+        client = _make_gemini_client()
+        analyzer = _make_gemini_analyzer(client)
+
+        analyzer.describe_frame(_VALID_B64, "My prompt.")
+
+        parts = client.generate_content.call_args[0][0]
+        assert any(
+            isinstance(p, str) and "My prompt." in p and "Focus on:" in p
+            for p in parts
+        )
+
+    def test_passes_image_as_dict_with_mime_type(self):
+        client = _make_gemini_client()
+        analyzer = _make_gemini_analyzer(client)
+
+        analyzer.describe_frame(_VALID_B64, "prompt")
+
+        parts = client.generate_content.call_args[0][0]
+        image_parts = [p for p in parts if isinstance(p, dict)]
+        assert len(image_parts) == 1
+        assert image_parts[0]["mime_type"] == "image/jpeg"
+
+    def test_returns_analysis_unavailable_on_exception(self):
+        client = MagicMock()
+        client.generate_content.side_effect = RuntimeError("api error")
+        analyzer = _make_gemini_analyzer(client)
+
+        result = analyzer.describe_frame(_VALID_B64, "prompt")
+
+        assert result == "[analysis unavailable]"
+
+    def test_does_not_raise_on_exception(self):
+        client = MagicMock()
+        client.generate_content.side_effect = Exception("any error")
+        analyzer = _make_gemini_analyzer(client)
+
+        result = analyzer.describe_frame(_VALID_B64, "prompt")
+        assert result == "[analysis unavailable]"
+
+
+class TestGeminiAnalyzerDescribeVideoOverall:
+    def test_returns_model_response(self):
+        client = _make_gemini_client("A person cooking in a kitchen.")
+        analyzer = _make_gemini_analyzer(client)
+
+        result = analyzer.describe_video_overall([_VALID_B64, _VALID_B64_2], "Describe the video.")
+
+        assert result == "A person cooking in a kitchen."
+
+    def test_appends_video_suffix_to_prompt(self):
+        client = _make_gemini_client()
+        analyzer = _make_gemini_analyzer(client)
+
+        analyzer.describe_video_overall([_VALID_B64], "My overall prompt.")
+
+        parts = client.generate_content.call_args[0][0]
+        assert any(
+            isinstance(p, str)
+            and "My overall prompt." in p
+            and "multiple frames" in p
+            for p in parts
+        )
+
+    def test_each_frame_becomes_image_part(self):
+        client = _make_gemini_client()
+        analyzer = _make_gemini_analyzer(client)
+
+        analyzer.describe_video_overall([_VALID_B64], "prompt")
+
+        parts = client.generate_content.call_args[0][0]
+        image_parts = [p for p in parts if isinstance(p, dict)]
+        assert len(image_parts) == 1
+        assert image_parts[0]["mime_type"] == "image/jpeg"
+
+    def test_subsamples_to_five_frames_when_more_than_five(self):
+        client = _make_gemini_client()
+        analyzer = _make_gemini_analyzer(client)
+        frames = [_base64.b64encode(str(i).encode()).decode() for i in range(20)]
+
+        analyzer.describe_video_overall(frames, "prompt")
+
+        parts = client.generate_content.call_args[0][0]
+        image_parts = [p for p in parts if isinstance(p, dict)]
+        assert len(image_parts) == 5
+
+    def test_returns_analysis_unavailable_on_exception(self):
+        client = MagicMock()
+        client.generate_content.side_effect = RuntimeError("timeout")
+        analyzer = _make_gemini_analyzer(client)
+
+        result = analyzer.describe_video_overall([_VALID_B64], "prompt")
+
+        assert result == "[analysis unavailable]"
+
+    def test_does_not_raise_on_exception(self):
+        client = MagicMock()
+        client.generate_content.side_effect = Exception("any error")
+        analyzer = _make_gemini_analyzer(client)
+
+        result = analyzer.describe_video_overall([_VALID_B64], "prompt")
+        assert result == "[analysis unavailable]"
+
+

@@ -13,8 +13,9 @@ SUPPORTED_EXTENSIONS: tuple[str, ...] = (
     ".mpeg",
 )
 
-DEFAULT_OLLAMA_MODEL: str = "llava:latest"
+DEFAULT_OLLAMA_MODEL: str = "llama3.2-vision:11b"
 DEFAULT_OLLAMA_HOST: str = "http://localhost:11434"
+DEFAULT_GOOGLE_MODEL: str = "gemini-1.5-flash"
 
 SCENE_THRESHOLD: float = 0.35
 MAX_FRAMES_PER_SCENE: int = 1

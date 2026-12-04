@@ -9,7 +9,7 @@ import numpy as np
 
 from scanner.analysis.scene import detect_scene_changes
 from scanner.analysis.speech import transcribe_speech
-from scanner.analysis.vision import LLaVAAnalyzer
+from scanner.analysis.vision import LLaVAAnalyzer, VisionAnalyzer
 from scanner.models import Event, VideoAnalysis
 from scanner.output.sidecar import write_sidecar
 from scanner.utils.time_format import format_time
@@ -17,7 +17,6 @@ from scanner.video.frames import extract_frames, frames_to_base64_jpeg
 from scanner.video.probe import probe_video
 
 if TYPE_CHECKING:
-    import ollama
     from faster_whisper import WhisperModel
 
 logger = logging.getLogger(__name__)
@@ -31,20 +30,22 @@ class VideoProcessor:
     """Orchestrates all pipeline stages to analyze a single video file.
 
     Args:
-        ollama_client: Pre-created ``ollama.Client`` instance.
+        analyzer: A :class:`~scanner.analysis.vision.VisionAnalyzer` instance
+            (either :class:`~scanner.analysis.vision.LLaVAAnalyzer` for Ollama
+            or :class:`~scanner.analysis.vision.GeminiAnalyzer` for Google).
         whisper_model: Pre-loaded ``WhisperModel`` instance (shared across videos).
-        model: Ollama model name to use for vision inference.
+        model: Model identifier stored in the output :class:`~scanner.models.VideoAnalysis`.
         prompt: Prompt passed to the vision model for each frame and overall.
     """
 
     def __init__(
         self,
-        ollama_client: "ollama.Client",
+        analyzer: VisionAnalyzer,
         whisper_model: "WhisperModel",
         model: str,
         prompt: str,
     ) -> None:
-        self._analyzer = LLaVAAnalyzer(client=ollama_client, model=model)
+        self._analyzer = analyzer
         self._whisper_model = whisper_model
         self._model = model
         self._prompt = prompt
@@ -67,29 +68,52 @@ class VideoProcessor:
         video_path = Path(video_path)
 
         # Stage 1: probe — failure skips video entirely (exception propagates)
+        logger.info("[1/7] Probing video: %s", video_path.name)
         meta = probe_video(video_path)
+        logger.info(
+            "      duration=%.1fs, fps=%.2f, resolution=%dx%d, codec=%s",
+            meta.duration, meta.fps, meta.width, meta.height, meta.codec,
+        )
 
         # Stage 2: scene detection (already catches internally; returns [] on error)
+        logger.info("[2/7] Detecting scene changes ...")
         scene_timestamps = detect_scene_changes(video_path, meta.fps)
+        logger.info("      %d scene change(s) detected", len(scene_timestamps))
 
         # Stage 3: speech transcription (already catches internally; returns [], [] on error)
+        logger.info("[3/7] Transcribing speech ...")
         transcript, speech_events = transcribe_speech(video_path, self._whisper_model)
+        logger.info("      %d speech segment(s) transcribed", len(transcript))
 
         # Stage 4: build frame timestamps
         frame_timestamps = _build_frame_timestamps(scene_timestamps, meta.duration)
+        logger.info("[4/7] Frame analysis: %d frame(s) queued for vision inference", len(frame_timestamps))
 
         # Stage 5: extract frames and describe each
+        total_frames = len(frame_timestamps)
+        logger.info("[5/7] Running per-frame vision inference ...")
         frames_b64: list[str] = []
         frame_events: list[Event] = []
+        frame_idx = 0
         try:
             for ts, frame in extract_frames(video_path, frame_timestamps):
                 try:
                     b64 = frames_to_base64_jpeg(frame)
                 except RuntimeError:
                     logger.warning("JPEG encoding failed at %.3fs in %s", ts, video_path)
+                    frame_idx += 1
                     continue
                 frames_b64.append(b64)
+                frame_idx += 1
+                logger.info(
+                    "      LLM [frame %d/%d at %s] querying model ...",
+                    frame_idx, total_frames, format_time(ts),
+                )
                 description = self._analyzer.describe_frame(b64, self._prompt)
+                logger.info(
+                    "      LLM [frame %d/%d at %s] → %s",
+                    frame_idx, total_frames, format_time(ts), description,
+                )
                 frame_events.append(
                     Event(
                         timestamp_seconds=ts,
@@ -102,7 +126,9 @@ class VideoProcessor:
             logger.warning("Frame extraction failed for %s", video_path, exc_info=True)
 
         # Stage 6: overall video description (uses up to 5 frames internally)
+        logger.info("[6/7] Generating overall video description from %d frame(s) ...", len(frames_b64))
         overall_description = self._analyzer.describe_video_overall(frames_b64, self._prompt)
+        logger.info("      LLM [overall] → %s", overall_description)
 
         # Stage 7: build scene-change events from detected timestamps
         scene_events = [
@@ -133,8 +159,9 @@ class VideoProcessor:
         )
 
         # Stage 9: write sidecar atomically
+        logger.info("[7/7] Writing sidecar (%d event(s)) ...", len(all_events))
         write_sidecar(video_path, analysis)
-        logger.info("Analysis complete for %s", video_path)
+        logger.info("Analysis complete for %s", video_path.name)
         return analysis
 
 

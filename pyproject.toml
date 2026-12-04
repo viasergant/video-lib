@@ -1,6 +1,6 @@
 [build-system]
 requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.backends.legacy:build"
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "video-lib-scanner"
@@ -11,6 +11,7 @@ dependencies = [
     "opencv-python-headless>=4.8",
     "ffmpeg-python>=0.2.0",
     "faster-whisper>=1.0.0",
+    "google-generativeai>=0.8.0",
     "ollama>=0.3.0",
     "numpy>=1.24",
 ]
@@ -26,6 +27,10 @@ dev = [
 
 [project.scripts]
 scan = "scanner.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["scanner*"]
 
 [tool.ruff]
 line-length = 100

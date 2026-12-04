@@ -9,6 +9,7 @@ import pytest
 
 from scanner.models import Event, TranscriptSegment, VideoAnalysis, VideoMeta
 from scanner.pipeline import VideoProcessor, _build_frame_timestamps
+from scanner.analysis.vision import LLaVAAnalyzer
 
 # ---------------------------------------------------------------------------
 # Fixtures / helpers
@@ -42,8 +43,12 @@ def _make_processor(
     model: str = _MODEL,
     prompt: str = _PROMPT,
 ) -> VideoProcessor:
+    client = ollama_client if ollama_client is not None else MagicMock()
+    if ollama_client is None:
+        client.generate.return_value = {"response": "a description"}
+    analyzer = LLaVAAnalyzer(client=client, model=model)
     return VideoProcessor(
-        ollama_client=ollama_client or MagicMock(),
+        analyzer=analyzer,
         whisper_model=whisper_model or MagicMock(),
         model=model,
         prompt=prompt,

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import base64
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     import ollama
@@ -15,6 +16,15 @@ _VIDEO_SUFFIX = (
 )
 _MAX_OVERALL_FRAMES: int = 5
 _ANALYSIS_UNAVAILABLE: str = "[analysis unavailable]"
+
+
+@runtime_checkable
+class VisionAnalyzer(Protocol):
+    """Protocol that every vision backend must satisfy."""
+
+    def describe_frame(self, frame_b64: str, prompt: str) -> str: ...
+
+    def describe_video_overall(self, sample_frames_b64: list[str], prompt: str) -> str: ...
 
 
 class LLaVAAnalyzer:
@@ -42,13 +52,16 @@ class LLaVAAnalyzer:
             The model's text response, or ``"[analysis unavailable]"`` on error.
         """
         full_prompt = f"{prompt} {_FRAME_SUFFIX}"
+        logger.debug("Sending frame to model '%s' (prompt: %s)", self._model, full_prompt)
         try:
             response = self._client.generate(
                 model=self._model,
                 prompt=full_prompt,
                 images=[frame_b64],
             )
-            return response["response"]
+            result = response["response"]
+            logger.debug("Model response (frame): %s", result)
+            return result
         except Exception:
             logger.warning("Frame description failed", exc_info=True)
             return _ANALYSIS_UNAVAILABLE
@@ -69,13 +82,82 @@ class LLaVAAnalyzer:
         """
         full_prompt = f"{prompt} {_VIDEO_SUFFIX}"
         frames = _subsample(sample_frames_b64, _MAX_OVERALL_FRAMES)
+        logger.debug(
+            "Sending %d frame(s) to model '%s' for overall description (prompt: %s)",
+            len(frames), self._model, full_prompt,
+        )
         try:
             response = self._client.generate(
                 model=self._model,
                 prompt=full_prompt,
                 images=frames,
             )
-            return response["response"]
+            result = response["response"]
+            logger.debug("Model response (overall): %s", result)
+            return result
+        except Exception:
+            logger.warning("Overall video description failed", exc_info=True)
+            return _ANALYSIS_UNAVAILABLE
+
+
+class GeminiAnalyzer:
+    """Describe video frames using a Google Gemini vision model.
+
+    Args:
+        client: A ``google.generativeai.GenerativeModel`` instance (injected).
+        model: The Gemini model name (stored for reference in results).
+    """
+
+    def __init__(self, client: object, model: str) -> None:
+        self._client = client
+        self._model = model
+
+    def describe_frame(self, frame_b64: str, prompt: str) -> str:
+        """Describe a single frame using the Gemini model.
+
+        Args:
+            frame_b64: Base-64-encoded JPEG frame.
+            prompt: Caller-supplied prompt prefix.
+
+        Returns:
+            The model's text response, or ``"[analysis unavailable]"`` on error.
+        """
+        full_prompt = f"{prompt} {_FRAME_SUFFIX}"
+        logger.debug("Sending frame to Gemini model '%s' (prompt: %s)", self._model, full_prompt)
+        try:
+            image_part = {"mime_type": "image/jpeg", "data": base64.b64decode(frame_b64)}
+            response = self._client.generate_content([full_prompt, image_part])  # type: ignore[union-attr]
+            result: str = response.text
+            logger.debug("Gemini response (frame): %s", result)
+            return result
+        except Exception:
+            logger.warning("Frame description failed", exc_info=True)
+            return _ANALYSIS_UNAVAILABLE
+
+    def describe_video_overall(self, sample_frames_b64: list[str], prompt: str) -> str:
+        """Describe a video by sampling up to 5 evenly-spaced frames.
+
+        Args:
+            sample_frames_b64: Base-64-encoded frames representing the video.
+            prompt: Caller-supplied prompt prefix.
+
+        Returns:
+            The model's text response, or ``"[analysis unavailable]"`` on error.
+        """
+        full_prompt = f"{prompt} {_VIDEO_SUFFIX}"
+        frames = _subsample(sample_frames_b64, _MAX_OVERALL_FRAMES)
+        logger.debug(
+            "Sending %d frame(s) to Gemini model '%s' for overall description (prompt: %s)",
+            len(frames), self._model, full_prompt,
+        )
+        try:
+            parts: list[object] = [full_prompt]
+            for f in frames:
+                parts.append({"mime_type": "image/jpeg", "data": base64.b64decode(f)})
+            response = self._client.generate_content(parts)  # type: ignore[union-attr]
+            result = response.text
+            logger.debug("Gemini response (overall): %s", result)
+            return result
         except Exception:
             logger.warning("Overall video description failed", exc_info=True)
             return _ANALYSIS_UNAVAILABLE

@@ -270,3 +270,101 @@ class TestRequiredOptions:
         result = runner.invoke(main, [])
         assert result.exit_code != 0
         assert "Missing option" in result.output or "missing" in result.output.lower()
+
+
+# ---------------------------------------------------------------------------
+# Google vision backend
+# ---------------------------------------------------------------------------
+
+def _run_google(args: list[str], mocks: dict, *, catch_exceptions: bool = False) -> object:
+    """Run CLI with google.generativeai and faster_whisper patched."""
+    runner = CliRunner()
+    import types
+
+    mock_genai_mod = types.ModuleType("google.generativeai")
+    mock_gemini_model = MagicMock()
+    mock_gemini_model.generate_content.return_value = MagicMock(text="description")
+    mock_genai_mod.configure = MagicMock()
+    mock_genai_mod.GenerativeModel = MagicMock(return_value=mock_gemini_model)
+
+    mock_google_mod = types.ModuleType("google")
+    mock_google_mod.generativeai = mock_genai_mod  # type: ignore[attr-defined]
+
+    mock_fw_mod = types.ModuleType("faster_whisper")
+    mock_fw_mod.WhisperModel = MagicMock(return_value=mocks["whisper"])
+
+    with (
+        patch.dict(
+            "sys.modules",
+            {
+                "google": mock_google_mod,
+                "google.generativeai": mock_genai_mod,
+                "faster_whisper": mock_fw_mod,
+            },
+        ),
+        patch("scanner.cli.VideoProcessor", return_value=mocks["processor"]),
+        patch("scanner.cli.sidecar_exists", return_value=mocks["sidecar_exists_return"]),
+    ):
+        return runner.invoke(main, args, catch_exceptions=catch_exceptions)
+
+
+class TestGoogleVisionBackend:
+    def test_exits_with_error_when_no_api_key(self, tmp_path):
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        result = _run_google(
+            ["--folder", str(tmp_path), "--vision-backend", "google"],
+            mocks,
+        )
+        assert result.exit_code == 1
+        assert "google-api-key" in result.output or "GOOGLE_API_KEY" in result.output
+
+    def test_proceeds_when_api_key_provided(self, tmp_path):
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        result = _run_google(
+            ["--folder", str(tmp_path), "--vision-backend", "google", "--google-api-key", "key123"],
+            mocks,
+        )
+        assert result.exit_code == 0
+
+    def test_ollama_not_contacted_for_google_backend(self, tmp_path):
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        # If ollama were contacted it would raise since no ollama module is patched in
+        result = _run_google(
+            ["--folder", str(tmp_path), "--vision-backend", "google", "--google-api-key", "key123"],
+            mocks,
+        )
+        assert result.exit_code == 0
+        mocks["ollama_client"].list.assert_not_called()
+
+    def test_api_key_from_env_var(self, tmp_path):
+        import os
+
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        runner = CliRunner()
+        import types
+
+        mock_genai_mod = types.ModuleType("google.generativeai")
+        mock_genai_mod.configure = MagicMock()
+        mock_genai_mod.GenerativeModel = MagicMock(return_value=MagicMock())
+        mock_google_mod = types.ModuleType("google")
+        mock_google_mod.generativeai = mock_genai_mod  # type: ignore[attr-defined]
+        mock_fw_mod = types.ModuleType("faster_whisper")
+        mock_fw_mod.WhisperModel = MagicMock(return_value=mocks["whisper"])
+
+        with (
+            patch.dict(
+                "sys.modules",
+                {"google": mock_google_mod, "google.generativeai": mock_genai_mod, "faster_whisper": mock_fw_mod},
+            ),
+            patch("scanner.cli.VideoProcessor", return_value=mocks["processor"]),
+            patch("scanner.cli.sidecar_exists", return_value=False),
+            patch.dict(os.environ, {"GOOGLE_API_KEY": "env-key"}),
+        ):
+            result = runner.invoke(
+                main, ["--folder", str(tmp_path), "--vision-backend", "google"]
+            )
+        assert result.exit_code == 0

@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING
 
 import click
 
+from scanner.analysis.vision import GeminiAnalyzer, LLaVAAnalyzer
 from scanner.config import (
+    DEFAULT_GOOGLE_MODEL,
     DEFAULT_OLLAMA_HOST,
     DEFAULT_OLLAMA_MODEL,
     SUPPORTED_EXTENSIONS,
@@ -20,7 +22,6 @@ from scanner.pipeline import VideoProcessor
 from scanner.utils.logging import setup_logging
 
 if TYPE_CHECKING:
-    import ollama
     from faster_whisper import WhisperModel
 
 logger = logging.getLogger(__name__)
@@ -46,10 +47,31 @@ logger = logging.getLogger(__name__)
     help="Recurse into sub-folders when discovering video files.",
 )
 @click.option(
-    "--model",
-    default=DEFAULT_OLLAMA_MODEL,
+    "--vision-backend",
+    "vision_backend",
+    default="ollama",
     show_default=True,
-    help="Ollama model name to use for vision inference.",
+    type=click.Choice(["ollama", "google"], case_sensitive=False),
+    help="Vision backend: 'ollama' (local) or 'google' (Gemini API).",
+)
+@click.option(
+    "--model",
+    default=None,
+    help=(
+        "Model name for vision inference. "
+        f"Defaults to '{DEFAULT_OLLAMA_MODEL}' for ollama or "
+        f"'{DEFAULT_GOOGLE_MODEL}' for google."
+    ),
+)
+@click.option(
+    "--google-api-key",
+    "google_api_key",
+    default=None,
+    envvar="GOOGLE_API_KEY",
+    help=(
+        "Google Gemini API key. Required when --vision-backend=google. "
+        "Can also be set via the GOOGLE_API_KEY environment variable."
+    ),
 )
 @click.option(
     "--whisper-model",
@@ -75,7 +97,9 @@ def main(
     folder: Path,
     prompt: str,
     recursive: bool,
-    model: str,
+    vision_backend: str,
+    model: str | None,
+    google_api_key: str | None,
     whisper_model_name: str,
     workers: int,
     verbose: bool,
@@ -85,21 +109,43 @@ def main(
 
     # lazy imports so the module stays importable even when these heavy
     # optional packages are absent (e.g. during unit-test collection)
-    import ollama as _ollama
     from faster_whisper import WhisperModel as _WhisperModel
 
-    # Step 1: check Ollama connectivity
-    ollama_client = _ollama.Client(host=DEFAULT_OLLAMA_HOST)
-    try:
-        ollama_client.list()
-    except Exception as exc:
-        click.echo(
-            f"ERROR: Cannot connect to Ollama at {DEFAULT_OLLAMA_HOST}: {exc}",
-            err=True,
-        )
-        sys.exit(1)
+    # Step 1: build the vision analyzer based on the selected backend
+    if vision_backend == "google":
+        if not google_api_key:
+            click.echo(
+                "ERROR: --google-api-key (or GOOGLE_API_KEY env var) is required "
+                "when using --vision-backend=google",
+                err=True,
+            )
+            sys.exit(1)
 
-    logger.debug("Ollama connectivity confirmed at %s", DEFAULT_OLLAMA_HOST)
+        import google.generativeai as _genai  # type: ignore[import-untyped]
+
+        effective_model = model or DEFAULT_GOOGLE_MODEL
+        _genai.configure(api_key=google_api_key)
+        gemini_client = _genai.GenerativeModel(effective_model)
+        analyzer: LLaVAAnalyzer | GeminiAnalyzer = GeminiAnalyzer(
+            client=gemini_client, model=effective_model
+        )
+        logger.debug("Google Gemini backend configured with model '%s'", effective_model)
+    else:
+        import ollama as _ollama  # type: ignore[import-untyped]
+
+        effective_model = model or DEFAULT_OLLAMA_MODEL
+        ollama_client = _ollama.Client(host=DEFAULT_OLLAMA_HOST)
+        try:
+            ollama_client.list()
+        except Exception as exc:
+            click.echo(
+                f"ERROR: Cannot connect to Ollama at {DEFAULT_OLLAMA_HOST}: {exc}",
+                err=True,
+            )
+            sys.exit(1)
+
+        logger.debug("Ollama connectivity confirmed at %s", DEFAULT_OLLAMA_HOST)
+        analyzer = LLaVAAnalyzer(client=ollama_client, model=effective_model)
 
     # Step 2: load WhisperModel once, shared across all videos
     logger.info("Loading Whisper model '%s' ...", whisper_model_name)
@@ -127,9 +173,9 @@ def main(
 
     # Step 4: process each video; skip if sidecar already exists
     processor = VideoProcessor(
-        ollama_client=ollama_client,
+        analyzer=analyzer,
         whisper_model=whisper,
-        model=model,
+        model=effective_model,
         prompt=prompt,
     )
 

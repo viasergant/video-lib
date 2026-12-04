@@ -1,4 +1,5 @@
 from scanner.config import (
+    DEFAULT_GOOGLE_MODEL,
     DEFAULT_OLLAMA_HOST,
     DEFAULT_OLLAMA_MODEL,
     FRAME_SAMPLE_INTERVAL,
@@ -27,11 +28,16 @@ def test_supported_extensions_no_duplicates():
 
 
 def test_default_ollama_model():
-    assert DEFAULT_OLLAMA_MODEL == "llava:latest"
+    assert DEFAULT_OLLAMA_MODEL == "llama3.2-vision:11b"
 
 
 def test_default_ollama_host():
     assert DEFAULT_OLLAMA_HOST.startswith("http")
+
+
+def test_default_google_model():
+    assert DEFAULT_GOOGLE_MODEL
+    assert isinstance(DEFAULT_GOOGLE_MODEL, str)
 
 
 def test_scene_threshold():
