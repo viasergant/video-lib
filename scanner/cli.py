@@ -7,8 +7,17 @@ from typing import TYPE_CHECKING
 
 import click
 
-from scanner.analysis.vision import GeminiAnalyzer, LLaVAAnalyzer
+from scanner.analysis.claude_cli import (
+    ClaudeCliAnalyzer,
+    check_claude_cli,
+    validate_claude_model,
+)
+from scanner.analysis.vision import GeminiAnalyzer, LLaVAAnalyzer, VisionAnalyzer
 from scanner.config import (
+    CLAUDE_FRAMES_PER_REQUEST,
+    CLAUDE_MAX_FRAMES_PER_VIDEO,
+    CLAUDE_PREFLIGHT_TIMEOUT_S,
+    DEFAULT_CLAUDE_MODEL,
     DEFAULT_GOOGLE_MODEL,
     DEFAULT_OLLAMA_HOST,
     DEFAULT_OLLAMA_MODEL,
@@ -17,6 +26,7 @@ from scanner.config import (
     WHISPER_DEVICE,
     WHISPER_MODEL,
 )
+from scanner.errors import ClaudeCliSetupError, UsageLimitReached
 from scanner.output.sidecar import sidecar_exists
 from scanner.pipeline import VideoProcessor
 from scanner.utils.logging import setup_logging
@@ -25,6 +35,7 @@ if TYPE_CHECKING:
     from faster_whisper import WhisperModel
 
 logger = logging.getLogger(__name__)
+
 
 
 @click.command()
@@ -51,8 +62,11 @@ logger = logging.getLogger(__name__)
     "vision_backend",
     default="ollama",
     show_default=True,
-    type=click.Choice(["ollama", "google"], case_sensitive=False),
-    help="Vision backend: 'ollama' (local) or 'google' (Gemini API).",
+    type=click.Choice(["ollama", "google", "claude-cli"], case_sensitive=False),
+    help=(
+        "Vision backend: 'ollama' (local), 'google' (Gemini API) or "
+        "'claude-cli' (Claude subscription via the Claude CLI)."
+    ),
 )
 @click.option(
     "--model",
@@ -60,7 +74,7 @@ logger = logging.getLogger(__name__)
     help=(
         "Model name for vision inference. "
         f"Defaults to '{DEFAULT_OLLAMA_MODEL}' for ollama or "
-        f"'{DEFAULT_GOOGLE_MODEL}' for google."
+        f"'{DEFAULT_GOOGLE_MODEL}' for google or '{DEFAULT_CLAUDE_MODEL}' for claude-cli."
     ),
 )
 @click.option(
@@ -72,6 +86,22 @@ logger = logging.getLogger(__name__)
         "Google Gemini API key. Required when --vision-backend=google. "
         "Can also be set via the GOOGLE_API_KEY environment variable."
     ),
+)
+@click.option(
+    "--claude-batch-size",
+    "claude_batch_size",
+    default=CLAUDE_FRAMES_PER_REQUEST,
+    show_default=True,
+    type=click.IntRange(min=1),
+    help="claude-cli backend: frames described per request.",
+)
+@click.option(
+    "--claude-max-frames",
+    "claude_max_frames",
+    default=CLAUDE_MAX_FRAMES_PER_VIDEO,
+    show_default=True,
+    type=click.IntRange(min=1),
+    help="claude-cli backend: maximum frames sent to Claude per video.",
 )
 @click.option(
     "--whisper-model",
@@ -100,6 +130,8 @@ def main(
     vision_backend: str,
     model: str | None,
     google_api_key: str | None,
+    claude_batch_size: int,
+    claude_max_frames: int,
     whisper_model_name: str,
     workers: int,
     verbose: bool,
@@ -112,6 +144,7 @@ def main(
     from faster_whisper import WhisperModel as _WhisperModel
 
     # Step 1: build the vision analyzer based on the selected backend
+    max_vision_frames: int | None = None
     if vision_backend == "google":
         if not google_api_key:
             click.echo(
@@ -126,10 +159,29 @@ def main(
         effective_model = model or DEFAULT_GOOGLE_MODEL
         _genai.configure(api_key=google_api_key)
         gemini_client = _genai.GenerativeModel(effective_model)
-        analyzer: LLaVAAnalyzer | GeminiAnalyzer = GeminiAnalyzer(
+        analyzer: VisionAnalyzer = GeminiAnalyzer(
             client=gemini_client, model=effective_model
         )
         logger.debug("Google Gemini backend configured with model '%s'", effective_model)
+    elif vision_backend == "claude-cli":
+        claude_alias = model or DEFAULT_CLAUDE_MODEL
+        if not validate_claude_model(claude_alias):
+            click.echo(
+                f"ERROR: invalid --model value for claude-cli: {claude_alias!r}",
+                err=True,
+            )
+            sys.exit(1)
+        try:
+            check_claude_cli(timeout=CLAUDE_PREFLIGHT_TIMEOUT_S)
+        except ClaudeCliSetupError as exc:
+            click.echo(f"ERROR: {exc}", err=True)
+            sys.exit(1)
+        effective_model = f"claude-cli:{claude_alias}"
+        analyzer = ClaudeCliAnalyzer(
+            model=claude_alias, frames_per_request=claude_batch_size
+        )
+        max_vision_frames = claude_max_frames
+        logger.debug("Claude CLI backend configured with model '%s'", claude_alias)
     else:
         import ollama as _ollama  # type: ignore[import-untyped]
 
@@ -159,10 +211,7 @@ def main(
     # Step 3: discover video files
     glob_fn = folder.rglob if recursive else folder.glob
     video_files: list[Path] = sorted(
-        p
-        for ext in SUPPORTED_EXTENSIONS
-        for p in glob_fn(f"*{ext}")
-        if p.is_file()
+        p for p in glob_fn("*") if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
     )
 
     if not video_files:
@@ -177,11 +226,13 @@ def main(
         whisper_model=whisper,
         model=effective_model,
         prompt=prompt,
+        max_vision_frames=max_vision_frames,
     )
 
     processed = 0
     skipped = 0
     failed = 0
+    stopped_by_limit = False
 
     for video_path in video_files:
         if sidecar_exists(video_path):
@@ -193,6 +244,10 @@ def main(
         try:
             processor.process(video_path)
             processed += 1
+        except UsageLimitReached:
+            logger.error("Usage limit reached while processing %s", video_path)
+            stopped_by_limit = True
+            break
         except Exception:
             logger.error("Failed to process %s", video_path, exc_info=True)
             failed += 1
@@ -200,3 +255,11 @@ def main(
     click.echo(
         f"Done. processed={processed}, skipped={skipped}, failed={failed}"
     )
+    if stopped_by_limit:
+        click.echo(
+            f"Stopped: Claude usage limit reached after {processed} completed video(s). "
+            "Re-run later to resume."
+        )
+        sys.exit(2)
+    if failed:
+        sys.exit(1)

@@ -9,9 +9,11 @@ import numpy as np
 
 from scanner.analysis.scene import detect_scene_changes
 from scanner.analysis.speech import transcribe_speech
-from scanner.analysis.vision import LLaVAAnalyzer, VisionAnalyzer
+from scanner.analysis.vision import BatchVisionAnalyzer, VisionAnalyzer
+from scanner.errors import VisionBackendError
 from scanner.models import Event, VideoAnalysis
 from scanner.output.sidecar import write_sidecar
+from scanner.utils.sampling import subsample_evenly
 from scanner.utils.time_format import format_time
 from scanner.video.frames import extract_frames, frames_to_base64_jpeg
 from scanner.video.probe import probe_video
@@ -36,6 +38,8 @@ class VideoProcessor:
         whisper_model: Pre-loaded ``WhisperModel`` instance (shared across videos).
         model: Model identifier stored in the output :class:`~scanner.models.VideoAnalysis`.
         prompt: Prompt passed to the vision model for each frame and overall.
+        max_vision_frames: Optional cap on frames sent to the vision backend per
+            video (evenly subsampled); ``None`` means no cap.
     """
 
     def __init__(
@@ -44,7 +48,9 @@ class VideoProcessor:
         whisper_model: "WhisperModel",
         model: str,
         prompt: str,
+        max_vision_frames: int | None = None,
     ) -> None:
+        self._max_vision_frames = max_vision_frames
         self._analyzer = analyzer
         self._whisper_model = whisper_model
         self._model = model
@@ -87,13 +93,17 @@ class VideoProcessor:
 
         # Stage 4: build frame timestamps
         frame_timestamps = _build_frame_timestamps(scene_timestamps, meta.duration)
+        if self._max_vision_frames is not None:
+            frame_timestamps = subsample_evenly(frame_timestamps, self._max_vision_frames)
         logger.info("[4/7] Frame analysis: %d frame(s) queued for vision inference", len(frame_timestamps))
 
-        # Stage 5: extract frames and describe each
+        # Stage 5: extract frames and describe them
         total_frames = len(frame_timestamps)
         logger.info("[5/7] Running per-frame vision inference ...")
         frames_b64: list[str] = []
+        frame_timestamps_ok: list[float] = []
         frame_events: list[Event] = []
+        batch_analyzer = self._analyzer if isinstance(self._analyzer, BatchVisionAnalyzer) else None
         frame_idx = 0
         try:
             for ts, frame in extract_frames(video_path, frame_timestamps):
@@ -104,31 +114,38 @@ class VideoProcessor:
                     frame_idx += 1
                     continue
                 frames_b64.append(b64)
+                frame_timestamps_ok.append(ts)
                 frame_idx += 1
+                if batch_analyzer is not None:
+                    continue
                 logger.info(
                     "      LLM [frame %d/%d at %s] querying model ...",
                     frame_idx, total_frames, format_time(ts),
                 )
                 description = self._analyzer.describe_frame(b64, self._prompt)
-                logger.info(
+                logger.debug(
                     "      LLM [frame %d/%d at %s] → %s",
                     frame_idx, total_frames, format_time(ts), description,
                 )
-                frame_events.append(
-                    Event(
-                        timestamp_seconds=ts,
-                        timestamp_formatted=format_time(ts),
-                        type="custom",
-                        description=description,
-                    )
-                )
+                frame_events.append(_frame_event(ts, description))
+        except VisionBackendError:
+            raise
         except Exception:
             logger.warning("Frame extraction failed for %s", video_path, exc_info=True)
+
+        if batch_analyzer is not None and frames_b64:
+            logger.info(
+                "      LLM [%d frame(s)] querying model in batches ...", len(frames_b64)
+            )
+            descriptions = batch_analyzer.describe_frames(frames_b64, self._prompt)
+            for ts, description in zip(frame_timestamps_ok, descriptions):
+                logger.debug("      LLM [frame at %s] → %s", format_time(ts), description)
+                frame_events.append(_frame_event(ts, description))
 
         # Stage 6: overall video description (uses up to 5 frames internally)
         logger.info("[6/7] Generating overall video description from %d frame(s) ...", len(frames_b64))
         overall_description = self._analyzer.describe_video_overall(frames_b64, self._prompt)
-        logger.info("      LLM [overall] → %s", overall_description)
+        logger.debug("      LLM [overall] → %s", overall_description)
 
         # Stage 7: build scene-change events from detected timestamps
         scene_events = [
@@ -163,6 +180,15 @@ class VideoProcessor:
         write_sidecar(video_path, analysis)
         logger.info("Analysis complete for %s", video_path.name)
         return analysis
+
+
+def _frame_event(timestamp: float, description: str) -> Event:
+    return Event(
+        timestamp_seconds=timestamp,
+        timestamp_formatted=format_time(timestamp),
+        type="custom",
+        description=description,
+    )
 
 
 def _build_frame_timestamps(scene_timestamps: list[float], duration: float) -> list[float]:

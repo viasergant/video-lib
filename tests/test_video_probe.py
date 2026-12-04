@@ -124,3 +124,96 @@ class TestProbeVideo:
                     probe_video("video.mp4")
 
         assert any("Failed to parse" in r.message for r in caplog.records)
+
+
+def _render_output(video_extra=None, audio=True, duration="12.5"):
+    video = {"codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080}
+    video.update(video_extra or {})
+    streams = [video] + (
+        [{"codec_type": "audio", "codec_name": "aac"}] if audio else []
+    )
+    return {"streams": streams, "format": {"duration": duration}}
+
+
+def _run_render(data):
+    from scanner.video.probe import probe_render_info
+
+    completed = MagicMock(stdout=json.dumps(data))
+    with patch(_PATCH, return_value=completed):
+        return probe_render_info("/v.mov")
+
+
+@pytest.mark.parametrize(
+    "raw,expected", [(-90, 270), (90, 90), (180, 180), (-180, 180), (0, 0)]
+)
+def test_render_info_rotation_from_display_matrix(raw, expected):
+    data = _render_output(
+        {"side_data_list": [{"side_data_type": "Display Matrix", "rotation": raw}]}
+    )
+    assert _run_render(data).rotation == expected
+
+
+def test_render_info_rotation_from_tag_and_default():
+    assert _run_render(_render_output({"tags": {"rotate": "90"}})).rotation == 90
+    assert _run_render(_render_output()).rotation == 0
+
+
+def test_render_info_rotation_unsupported_raises():
+    data = _render_output({"side_data_list": [{"rotation": 45}]})
+    with pytest.raises(RuntimeError):
+        _run_render(data)
+
+
+def test_render_info_audio_present_and_absent():
+    assert _run_render(_render_output(audio=True)).has_audio is True
+    assert _run_render(_render_output(audio=False)).has_audio is False
+
+
+@pytest.mark.parametrize(
+    "transfer,hdr",
+    [("smpte2084", True), ("arib-std-b67", True), ("bt709", False), (None, False)],
+)
+def test_render_info_hdr(transfer, hdr):
+    extra = {"color_transfer": transfer} if transfer else {}
+    assert _run_render(_render_output(extra)).hdr is hdr
+
+
+def test_render_info_real_duration_and_size():
+    info = _run_render(_render_output(duration="58.2"))
+    assert (info.duration_seconds, info.width, info.height) == (58.2, 1920, 1080)
+
+
+def test_render_info_duration_falls_back_to_stream():
+    data = {
+        "streams": [
+            {"codec_type": "video", "width": 4, "height": 2, "duration": "3.0"}
+        ],
+        "format": {},
+    }
+    assert _run_render(data).duration_seconds == 3.0
+
+
+def test_render_info_no_video_stream_raises():
+    data = {"streams": [{"codec_type": "audio"}], "format": {"duration": "1"}}
+    with pytest.raises(RuntimeError):
+        _run_render(data)
+
+
+def test_render_info_ffprobe_failure_raises():
+    from scanner.video.probe import probe_render_info
+
+    with (
+        patch(_PATCH, side_effect=subprocess.CalledProcessError(1, "ffprobe")),
+        pytest.raises(RuntimeError),
+    ):
+        probe_render_info("/v.mov")
+
+
+def test_render_info_bad_json_raises():
+    from scanner.video.probe import probe_render_info
+
+    with (
+        patch(_PATCH, return_value=MagicMock(stdout="not json")),
+        pytest.raises(RuntimeError),
+    ):
+        probe_render_info("/v.mov")

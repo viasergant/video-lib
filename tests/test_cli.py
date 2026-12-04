@@ -66,9 +66,11 @@ def _run(args: list[str], mocks: dict, *, catch_exceptions: bool = False) -> obj
     mock_fw_mod = types.ModuleType("faster_whisper")
     mock_fw_mod.WhisperModel = MagicMock(return_value=mocks["whisper"])
 
+    mocks["processor_cls"] = MagicMock(return_value=mocks["processor"])
+
     with (
         patch.dict("sys.modules", {"ollama": mock_ollama_mod, "faster_whisper": mock_fw_mod}),
-        patch("scanner.cli.VideoProcessor", return_value=mocks["processor"]),
+        patch("scanner.cli.VideoProcessor", mocks["processor_cls"]),
         patch("scanner.cli.sidecar_exists", return_value=mocks["sidecar_exists_return"]),
     ):
         return runner.invoke(main, args, catch_exceptions=catch_exceptions)
@@ -111,6 +113,19 @@ class TestVideoDiscovery:
         assert result.exit_code == 0
         # processor.process should only be called for video files
         assert mocks["processor"].process.call_count == 2
+
+    def test_discovers_uppercase_extensions(self, tmp_path):
+        _make_video_files(tmp_path, ["IMG_0001.MOV", "clip.Mp4"])
+        mocks = _base_patches()
+        _run(["--folder", str(tmp_path)], mocks)
+        assert mocks["processor"].process.call_count == 2
+
+    def test_ignores_non_video_files(self, tmp_path):
+        _make_video_files(tmp_path, ["notes.txt", "clip.mp4.json"])
+        mocks = _base_patches()
+        result = _run(["--folder", str(tmp_path)], mocks)
+        mocks["processor"].process.assert_not_called()
+        assert "No video files found" in result.output
 
     def test_non_recursive_does_not_descend(self, tmp_path):
         sub = tmp_path / "sub"
@@ -368,3 +383,244 @@ class TestGoogleVisionBackend:
                 main, ["--folder", str(tmp_path), "--vision-backend", "google"]
             )
         assert result.exit_code == 0
+
+
+# ---------------------------------------------------------------------------
+# Claude CLI vision backend
+# ---------------------------------------------------------------------------
+
+def _run_claude(
+    args: list[str],
+    mocks: dict,
+    *,
+    catch_exceptions: bool = False,
+    preflight_error: Exception | None = None,
+) -> object:
+    """Run the CLI with the Claude backend; faster_whisper, preflight and processor are patched."""
+    import types
+
+    runner = CliRunner()
+    mock_fw_mod = types.ModuleType("faster_whisper")
+    mock_fw_mod.WhisperModel = MagicMock(return_value=mocks["whisper"])  # type: ignore[attr-defined]
+    mocks["whisper_cls"] = mock_fw_mod.WhisperModel
+    processor_cls = MagicMock(return_value=mocks["processor"])
+    mocks["processor_cls"] = processor_cls
+
+    with (
+        patch.dict("sys.modules", {"faster_whisper": mock_fw_mod}),
+        patch("scanner.cli.VideoProcessor", processor_cls),
+        patch("scanner.cli.sidecar_exists", return_value=mocks["sidecar_exists_return"]),
+        patch("scanner.cli.check_claude_cli", side_effect=preflight_error) as preflight,
+    ):
+        mocks["preflight"] = preflight
+        return runner.invoke(main, args, catch_exceptions=catch_exceptions)
+
+
+class TestClaudeCliBackend:
+    def test_claude_backend_builds_claude_analyzer(self, tmp_path):
+        from scanner.analysis.claude_cli import ClaudeCliAnalyzer
+
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        result = _run_claude(["--folder", str(tmp_path), "--vision-backend", "claude-cli"], mocks)
+        assert result.exit_code == 0
+        kwargs = mocks["processor_cls"].call_args.kwargs
+        assert isinstance(kwargs["analyzer"], ClaudeCliAnalyzer)
+
+    def test_sidecar_model_label_uses_claude_cli_prefix(self, tmp_path):
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        _run_claude(["--folder", str(tmp_path), "--vision-backend", "claude-cli"], mocks)
+        assert mocks["processor_cls"].call_args.kwargs["model"] == "claude-cli:sonnet"
+
+    def test_model_option_overrides_default_alias(self, tmp_path):
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        _run_claude(
+            ["--folder", str(tmp_path), "--vision-backend", "claude-cli", "--model", "opus"],
+            mocks,
+        )
+        assert mocks["processor_cls"].call_args.kwargs["model"] == "claude-cli:opus"
+
+    def test_ollama_not_contacted_for_claude_backend(self, tmp_path):
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        result = _run_claude(["--folder", str(tmp_path), "--vision-backend", "claude-cli"], mocks)
+        assert result.exit_code == 0
+        mocks["ollama_client"].list.assert_not_called()
+
+    def test_default_backend_is_still_ollama(self, tmp_path):
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        result = _run(["--folder", str(tmp_path)], mocks)
+        assert result.exit_code == 0
+        mocks["ollama_client"].list.assert_called_once()
+
+
+class TestClaudeModelValidation:
+    @pytest.mark.parametrize("bad", ["--dangerous", "-x", "a b", "a;b"])
+    def test_invalid_model_is_rejected_before_any_work(self, tmp_path, bad):
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        result = _run_claude(
+            ["--folder", str(tmp_path), "--vision-backend", "claude-cli", "--model", bad],
+            mocks,
+        )
+        assert result.exit_code == 1
+        assert "invalid --model" in result.output
+        mocks["processor"].process.assert_not_called()
+
+    @pytest.mark.parametrize("good", ["sonnet", "opus", "claude-sonnet-5-5", "sonnet[1m]"])
+    def test_valid_model_values_are_accepted(self, tmp_path, good):
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        result = _run_claude(
+            ["--folder", str(tmp_path), "--vision-backend", "claude-cli", "--model", good],
+            mocks,
+        )
+        assert result.exit_code == 0
+
+
+class TestExitCodesAndLimitStop:
+    def test_all_videos_processed_exits_zero(self, tmp_path):
+        _make_video_files(tmp_path, ["a.mp4", "b.mp4"])
+        mocks = _base_patches()
+        result = _run(["--folder", str(tmp_path)], mocks)
+        assert result.exit_code == 0
+
+    def test_failed_video_exits_one_on_default_backend(self, tmp_path):
+        _make_video_files(tmp_path, ["a.mp4"])
+        mocks = _base_patches(process_side_effect=RuntimeError("boom"))
+        result = _run(["--folder", str(tmp_path)], mocks)
+        assert result.exit_code == 1
+        assert "failed=1" in result.output
+
+    def test_failure_does_not_abort_batch(self, tmp_path):
+        _make_video_files(tmp_path, ["a.mp4", "b.mp4", "c.mp4"])
+        mocks = _base_patches(process_side_effect=[RuntimeError("boom"), None, None])
+        result = _run(["--folder", str(tmp_path)], mocks)
+        assert mocks["processor"].process.call_count == 3
+        assert "processed=2" in result.output and "failed=1" in result.output
+
+    def test_usage_limit_stops_batch_and_exits_two(self, tmp_path):
+        from scanner.errors import UsageLimitReached
+
+        _make_video_files(tmp_path, ["a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4"])
+        mocks = _base_patches(
+            process_side_effect=[None, None, UsageLimitReached("limit"), None, None]
+        )
+        result = _run_claude(
+            ["--folder", str(tmp_path), "--vision-backend", "claude-cli"], mocks
+        )
+        assert result.exit_code == 2
+        assert mocks["processor"].process.call_count == 3
+        assert "processed=2" in result.output
+        assert (
+            "Stopped: Claude usage limit reached after 2 completed video(s). "
+            "Re-run later to resume." in result.output
+        )
+
+    def test_usage_limit_on_first_video_reports_zero_completed(self, tmp_path):
+        from scanner.errors import UsageLimitReached
+
+        _make_video_files(tmp_path, ["a.mp4", "b.mp4"])
+        mocks = _base_patches(process_side_effect=UsageLimitReached("limit"))
+        result = _run_claude(
+            ["--folder", str(tmp_path), "--vision-backend", "claude-cli"], mocks
+        )
+        assert result.exit_code == 2
+        assert mocks["processor"].process.call_count == 1
+        assert "after 0 completed video(s)" in result.output
+
+
+class TestClaudeTuningOptions:
+    def test_defaults_are_passed_to_processor_and_analyzer(self, tmp_path):
+        _make_video_files(tmp_path, ["a.mp4"])
+        mocks = _base_patches()
+        _run_claude(["--folder", str(tmp_path), "--vision-backend", "claude-cli"], mocks)
+        kwargs = mocks["processor_cls"].call_args.kwargs
+        assert kwargs["max_vision_frames"] == 20
+        assert kwargs["analyzer"]._frames_per_request == 5
+
+    def test_custom_values_are_passed_through(self, tmp_path):
+        _make_video_files(tmp_path, ["a.mp4"])
+        mocks = _base_patches()
+        _run_claude(
+            [
+                "--folder", str(tmp_path), "--vision-backend", "claude-cli",
+                "--claude-batch-size", "3", "--claude-max-frames", "9",
+            ],
+            mocks,
+        )
+        kwargs = mocks["processor_cls"].call_args.kwargs
+        assert kwargs["max_vision_frames"] == 9
+        assert kwargs["analyzer"]._frames_per_request == 3
+
+    @pytest.mark.parametrize("option", ["--claude-batch-size", "--claude-max-frames"])
+    def test_values_below_one_are_rejected(self, tmp_path, option):
+        _make_video_files(tmp_path, ["a.mp4"])
+        mocks = _base_patches()
+        result = _run_claude(
+            ["--folder", str(tmp_path), "--vision-backend", "claude-cli", option, "0"], mocks
+        )
+        assert result.exit_code == 2
+        mocks["processor"].process.assert_not_called()
+
+    def test_other_backends_get_no_frame_cap(self, tmp_path):
+        _make_video_files(tmp_path, ["a.mp4"])
+        mocks = _base_patches()
+        _run(["--folder", str(tmp_path)], mocks)
+        kwargs = mocks["processor_cls"].call_args.kwargs if "processor_cls" in mocks else {}
+        assert kwargs.get("max_vision_frames") is None
+
+
+class TestClaudePreflight:
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Claude CLI not found. Install Claude Code and make sure 'claude' is on PATH.",
+            "Claude CLI is not logged in. Run 'claude auth login' and retry.",
+            "Claude CLI did not respond to 'claude auth status' within 5 seconds.",
+        ],
+    )
+    def test_setup_failure_prints_message_and_exits_one_before_any_work(self, tmp_path, message):
+        from scanner.errors import ClaudeCliSetupError
+
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        result = _run_claude(
+            ["--folder", str(tmp_path), "--vision-backend", "claude-cli"],
+            mocks,
+            preflight_error=ClaudeCliSetupError(message),
+        )
+        assert result.exit_code == 1
+        assert f"ERROR: {message}" in result.output
+        mocks["whisper_cls"].assert_not_called()
+        mocks["processor"].process.assert_not_called()
+
+    def test_preflight_runs_once_for_the_claude_backend(self, tmp_path):
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        _run_claude(["--folder", str(tmp_path), "--vision-backend", "claude-cli"], mocks)
+        mocks["preflight"].assert_called_once()
+
+    def test_preflight_not_run_for_other_backends(self, tmp_path):
+        _make_video_files(tmp_path, ["clip.mp4"])
+        mocks = _base_patches()
+        with patch("scanner.cli.check_claude_cli") as preflight:
+            _run(["--folder", str(tmp_path)], mocks)
+        preflight.assert_not_called()
+
+    def test_timed_out_video_is_failed_and_next_video_still_processed(self, tmp_path):
+        from scanner.errors import VisionBackendError
+
+        _make_video_files(tmp_path, ["a.mp4", "b.mp4"])
+        mocks = _base_patches(
+            process_side_effect=[VisionBackendError("Claude request timed out after 120s"), None]
+        )
+        result = _run_claude(
+            ["--folder", str(tmp_path), "--vision-backend", "claude-cli"], mocks
+        )
+        assert mocks["processor"].process.call_count == 2
+        assert "processed=1" in result.output and "failed=1" in result.output
+        assert result.exit_code == 1

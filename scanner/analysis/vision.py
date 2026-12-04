@@ -27,6 +27,18 @@ class VisionAnalyzer(Protocol):
     def describe_video_overall(self, sample_frames_b64: list[str], prompt: str) -> str: ...
 
 
+@runtime_checkable
+class BatchVisionAnalyzer(VisionAnalyzer, Protocol):
+    """A vision backend that can describe many frames in few requests.
+
+    Unlike the per-frame methods of :class:`VisionAnalyzer`, implementations
+    raise :class:`~scanner.errors.VisionBackendError` on failure instead of
+    returning placeholder text.
+    """
+
+    def describe_frames(self, frames_b64: list[str], prompt: str) -> list[str]: ...
+
+
 class LLaVAAnalyzer:
     """Describe video frames using a LLaVA vision model via Ollama.
 

@@ -60,3 +60,33 @@ class VideoAnalysis:
                 for s in self.transcript
             ],
         }
+
+
+@dataclass(frozen=True)
+class RenderInfo:
+    """What the film renderer needs to know about one source video."""
+
+    duration_seconds: float
+    width: int
+    height: int
+    rotation: int  # 0, 90, 180 or 270 (clockwise degrees applied on display)
+    has_audio: bool
+    hdr: bool
+
+    def __post_init__(self) -> None:
+        if self.rotation not in (0, 90, 180, 270):
+            raise ValueError("rotation must be 0, 90, 180 or 270")
+        if self.duration_seconds <= 0:
+            raise ValueError("duration_seconds must be greater than 0")
+
+    @property
+    def is_upright(self) -> bool:
+        """True when the stored picture is turned a quarter on display."""
+        return self.rotation in (90, 270)
+
+    @property
+    def displayed_size(self) -> tuple[int, int]:
+        """Width and height as a player shows the picture (rotation applied)."""
+        if self.is_upright:
+            return self.height, self.width
+        return self.width, self.height

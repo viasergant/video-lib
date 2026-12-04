@@ -433,3 +433,183 @@ class TestGridFallback:
         processor.process(_VIDEO_PATH)
 
         assert captured_ts == sorted(scenes)
+
+
+# ---------------------------------------------------------------------------
+# Batch vision backend (claude-cli) path
+# ---------------------------------------------------------------------------
+
+class _BatchStub:
+    """Minimal BatchVisionAnalyzer: records calls, returns numbered descriptions."""
+
+    def __init__(self, *, frames_error: Exception | None = None,
+                 overall_error: Exception | None = None) -> None:
+        self.frame_calls: list[list[str]] = []
+        self.single_calls = 0
+        self.overall_calls: list[list[str]] = []
+        self._frames_error = frames_error
+        self._overall_error = overall_error
+
+    def describe_frame(self, frame_b64: str, prompt: str) -> str:
+        self.single_calls += 1
+        return "single"
+
+    def describe_frames(self, frames_b64: list[str], prompt: str) -> list[str]:
+        self.frame_calls.append(list(frames_b64))
+        if self._frames_error:
+            raise self._frames_error
+        return [f"batch desc {i}" for i in range(len(frames_b64))]
+
+    def describe_video_overall(self, sample_frames_b64: list[str], prompt: str) -> str:
+        self.overall_calls.append(list(sample_frames_b64))
+        if self._overall_error:
+            raise self._overall_error
+        return "overall from batch"
+
+
+def _batch_processor(monkeypatch, stub: _BatchStub, **kwargs):
+    processor, mocks = _patched_process(monkeypatch, **kwargs)
+    processor._analyzer = stub
+    return processor, mocks
+
+
+class TestBatchAnalyzerPath:
+    def test_single_describe_frames_call_for_all_frames(self, monkeypatch):
+        stub = _BatchStub()
+        processor, _ = _batch_processor(monkeypatch, stub, scene_timestamps=[1.0, 3.0, 6.0])
+        processor.process(_VIDEO_PATH)
+        assert len(stub.frame_calls) == 1
+        assert len(stub.frame_calls[0]) == 3
+        assert stub.single_calls == 0
+
+    def test_frame_events_have_timestamps_and_batch_descriptions(self, monkeypatch):
+        stub = _BatchStub()
+        processor, _ = _batch_processor(monkeypatch, stub, scene_timestamps=[1.0, 3.0, 6.0])
+        analysis = processor.process(_VIDEO_PATH)
+        custom = [e for e in analysis.events if e.type == "custom"]
+        assert [e.timestamp_seconds for e in custom] == [1.0, 3.0, 6.0]
+        assert [e.description for e in custom] == [
+            "batch desc 0", "batch desc 1", "batch desc 2",
+        ]
+
+    def test_overall_description_comes_from_batch_analyzer(self, monkeypatch):
+        stub = _BatchStub()
+        processor, _ = _batch_processor(monkeypatch, stub)
+        assert processor.process(_VIDEO_PATH).description == "overall from batch"
+
+    def test_per_frame_analyzer_still_uses_describe_frame_loop(self, monkeypatch):
+        processor, mocks = _patched_process(monkeypatch, scene_timestamps=[1.0, 3.0, 6.0])
+        processor.process(_VIDEO_PATH)
+        assert mocks["client"].generate.call_count == 3
+
+
+class TestDescriptionsNotLoggedAtInfo:
+    """Constitution V / FR-012: no description text at INFO or above."""
+
+    def test_batch_path_logs_no_description_at_info(self, monkeypatch, caplog):
+        stub = _BatchStub()
+        processor, _ = _batch_processor(monkeypatch, stub)
+        with caplog.at_level(logging.INFO, logger="scanner.pipeline"):
+            processor.process(_VIDEO_PATH)
+        text = " ".join(r.getMessage() for r in caplog.records)
+        assert "batch desc" not in text
+        assert "overall from batch" not in text
+
+    def test_per_frame_path_logs_no_description_at_info(self, monkeypatch, caplog):
+        processor, _ = _patched_process(
+            monkeypatch,
+            describe_frame_return="secret frame text",
+            describe_overall_return="secret overall text",
+        )
+        with caplog.at_level(logging.INFO, logger="scanner.pipeline"):
+            processor.process(_VIDEO_PATH)
+        text = " ".join(r.getMessage() for r in caplog.records)
+        assert "secret frame text" not in text
+        assert "secret overall text" not in text
+
+
+class TestBackendErrorsPropagate:
+    def test_backend_error_from_batch_call_prevents_sidecar(self, monkeypatch):
+        from scanner.errors import VisionBackendError
+
+        stub = _BatchStub(frames_error=VisionBackendError("boom"))
+        processor, mocks = _batch_processor(monkeypatch, stub)
+        with pytest.raises(VisionBackendError):
+            processor.process(_VIDEO_PATH)
+        mocks["write"].assert_not_called()
+
+    def test_usage_limit_from_batch_call_propagates(self, monkeypatch):
+        from scanner.errors import UsageLimitReached
+
+        stub = _BatchStub(frames_error=UsageLimitReached("limit"))
+        processor, mocks = _batch_processor(monkeypatch, stub)
+        with pytest.raises(UsageLimitReached):
+            processor.process(_VIDEO_PATH)
+        mocks["write"].assert_not_called()
+
+    def test_backend_error_from_overall_description_prevents_sidecar(self, monkeypatch):
+        from scanner.errors import VisionBackendError
+
+        stub = _BatchStub(overall_error=VisionBackendError("boom"))
+        processor, mocks = _batch_processor(monkeypatch, stub)
+        with pytest.raises(VisionBackendError):
+            processor.process(_VIDEO_PATH)
+        mocks["write"].assert_not_called()
+
+    def test_backend_error_raised_by_describe_frame_propagates(self, monkeypatch):
+        from scanner.errors import VisionBackendError
+
+        processor, mocks = _patched_process(monkeypatch)
+        processor._analyzer.describe_frame = MagicMock(side_effect=VisionBackendError("x"))
+        with pytest.raises(VisionBackendError):
+            processor.process(_VIDEO_PATH)
+        mocks["write"].assert_not_called()
+
+    def test_ordinary_extraction_errors_are_still_swallowed(self, monkeypatch):
+        processor, mocks = _patched_process(monkeypatch)
+        monkeypatch.setattr(
+            "scanner.pipeline.extract_frames", MagicMock(side_effect=RuntimeError("cv2 broke"))
+        )
+        processor.process(_VIDEO_PATH)
+        mocks["write"].assert_called_once()
+
+    def test_no_frames_with_batch_analyzer_does_not_write_placeholder(self, monkeypatch):
+        """Zero frames: the batch analyzer's overall call decides; its error means no sidecar."""
+        from scanner.errors import VisionBackendError
+
+        stub = _BatchStub(overall_error=VisionBackendError("no frames"))
+        processor, mocks = _batch_processor(monkeypatch, stub, frames=[])
+        with pytest.raises(VisionBackendError):
+            processor.process(_VIDEO_PATH)
+        assert stub.frame_calls == []
+        mocks["write"].assert_not_called()
+
+
+class TestMaxVisionFrames:
+    def _processor(self, monkeypatch, stub, cap, scenes):
+        processor, mocks = _batch_processor(monkeypatch, stub, scene_timestamps=scenes)
+        processor._max_vision_frames = cap
+        return processor, mocks
+
+    def test_cap_limits_frames_requested_from_extractor(self, monkeypatch):
+        stub = _BatchStub()
+        scenes = [float(t) for t in range(1, 11)]
+        processor, mocks = self._processor(monkeypatch, stub, 4, scenes)
+        processor.process(_VIDEO_PATH)
+        requested = mocks["extract"].call_args.args[1]
+        assert len(requested) == 4
+        assert requested[0] == scenes[0] and requested[-1] == scenes[-1]
+
+    def test_no_cap_by_default(self, monkeypatch):
+        stub = _BatchStub()
+        scenes = [float(t) for t in range(1, 11)]
+        processor, mocks = _batch_processor(monkeypatch, stub, scene_timestamps=scenes)
+        processor.process(_VIDEO_PATH)
+        assert len(mocks["extract"].call_args.args[1]) == 10
+
+    def test_constructor_accepts_max_vision_frames(self):
+        processor = VideoProcessor(
+            analyzer=MagicMock(), whisper_model=MagicMock(), model="m", prompt="p",
+            max_vision_frames=7,
+        )
+        assert processor._max_vision_frames == 7

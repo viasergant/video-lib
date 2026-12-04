@@ -111,3 +111,34 @@ class TestVideoAnalysis:
         va2 = make_analysis()
         va1.events.append(make_event())
         assert va2.events == []
+
+
+class TestRenderInfo:
+    def _info(self, **kwargs):
+        from scanner.models import RenderInfo
+
+        base = {
+            "duration_seconds": 5.0,
+            "width": 1920,
+            "height": 1080,
+            "rotation": 0,
+            "has_audio": True,
+            "hdr": False,
+        }
+        base.update(kwargs)
+        return RenderInfo(**base)
+
+    @pytest.mark.parametrize("rotation,upright", [(0, False), (90, True), (180, False), (270, True)])
+    def test_upright_detection(self, rotation, upright):
+        info = self._info(rotation=rotation)
+        assert info.is_upright is upright
+        assert info.displayed_size == ((1080, 1920) if upright else (1920, 1080))
+
+    @pytest.mark.parametrize("rotation", [45, -90, 360])
+    def test_rejects_bad_rotation(self, rotation):
+        with pytest.raises(ValueError):
+            self._info(rotation=rotation)
+
+    def test_rejects_non_positive_duration(self):
+        with pytest.raises(ValueError):
+            self._info(duration_seconds=0)

@@ -404,3 +404,17 @@ class TestGeminiAnalyzerDescribeVideoOverall:
         assert result == "[analysis unavailable]"
 
 
+
+
+class TestBatchProtocolConformance:
+    """Existing backends must keep the per-frame path (guards unchanged output)."""
+
+    def test_llava_does_not_satisfy_batch_protocol(self):
+        from scanner.analysis.vision import BatchVisionAnalyzer
+
+        assert not isinstance(_make_analyzer(), BatchVisionAnalyzer)
+
+    def test_gemini_does_not_satisfy_batch_protocol(self):
+        from scanner.analysis.vision import BatchVisionAnalyzer
+
+        assert not isinstance(GeminiAnalyzer(client=MagicMock(), model="m"), BatchVisionAnalyzer)

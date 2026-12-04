@@ -77,7 +77,8 @@ share.
 - Tooling is fixed: `click` for CLI, OpenCV for scene detection, ffmpeg for probing/audio,
   faster-whisper for speech. Adding or replacing a core dependency requires a documented
   justification in the PR and an update to `pyproject.toml` and `requirements.txt` together.
-- Code MUST pass `ruff` (line length 100), `black`, and `mypy --strict`; all public functions
+- Code MUST meet `ruff` (line length 100), `black`, and `mypy --strict` with no new findings
+  versus the baseline defined in "Development Workflow & Quality Gates"; all public functions
   are fully type-annotated.
 - Supported platforms: Ubuntu 22.04 LTS (via `install.sh`) and macOS for development.
   `install.sh` and README prerequisites MUST be updated whenever a system dependency changes.
@@ -88,8 +89,16 @@ share.
 
 - Work is tracked in Jira with the `VL-` prefix; branches and PR titles reference the ticket
   (e.g. `VL-15: add install.sh`). Changes land via pull request, not direct commits to `main`.
-- Before opening a PR, the following MUST pass: `ruff check .`, `black --check .`,
-  `mypy scanner`, and `pytest`.
+- Before opening a PR, `pytest` MUST pass, and `ruff check .`, `black --check .` and
+  `mypy scanner` MUST report no new findings versus the baseline.
+- The baseline is the set of findings each tool reports on the target branch at the time the PR
+  is opened. A finding is new if it is not in that set: compare per tool and per file, not only
+  by total count. The PR description MUST state the baseline and the after-change finding count
+  for each of the three tools.
+- A tool that reports zero findings on the target branch has a zero baseline: any finding it
+  reports on the PR is new and MUST be fixed before merge.
+- A PR MAY fix baseline findings, but a feature PR MUST NOT bundle unrelated reformatting of
+  files it does not otherwise change; baseline cleanup belongs in its own PR.
 - Test coverage of `scanner/` MUST be at least 80%; a PR that lowers coverage below the gate
   MUST NOT be merged.
 - Changes are kept minimal: no unrelated refactors in a feature PR; existing naming and
@@ -111,4 +120,4 @@ This constitution supersedes other practices and ad hoc preferences for this rep
 - Runtime guidance for agents lives in `AGENTS.md` and the user's Claude Code configuration;
   where they conflict with this constitution, the constitution wins.
 
-**Version**: 1.0.0 | **Ratified**: 2026-03-23 | **Last Amended**: 2026-12-04
+**Version**: 1.1.0 | **Ratified**: 2026-03-23 | **Last Amended**: 2026-12-04
