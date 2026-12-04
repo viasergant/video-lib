@@ -49,3 +49,19 @@ FILM_SUMMARY_CHARS: int = 400
 FILM_FRAME_LINE_CHARS: int = 140
 FILM_SPEECH_LINE_CHARS: int = 120
 FILM_TRIMMED_LINES_PER_VIDEO: int = 6
+
+# --- web control page -------------------------------------------------------
+WEB_DEFAULT_PORT: int = 8765
+WEB_MIN_PORT: int = 1024
+WEB_MAX_PORT: int = 65535
+WEB_MAX_BODY_BYTES: int = 64 * 1024
+WEB_RAW_SIDECAR_MAX_BYTES: int = 2 * 1024 * 1024
+WEB_FILM_NAME_MAX_CHARS: int = 100
+WEB_POLL_SECONDS: float = 1.0
+WEB_CANCEL_GRACE_S: float = 10.0
+
+CLIP_DURATION_TOLERANCE_S: float = 0.2
+CLIP_STEM_MAX_CHARS: int = 60
+CLIP_FOLDER_MAX_CHARS: int = 300
+CLIP_CUT_TIMEOUT_S: float = 600.0
+CLIP_LIST_NAME: str = "clips.txt"

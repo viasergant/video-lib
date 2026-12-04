@@ -624,3 +624,54 @@ class TestClaudePreflight:
         assert mocks["processor"].process.call_count == 2
         assert "processed=1" in result.output and "failed=1" in result.output
         assert result.exit_code == 1
+
+
+class TestOnlyOption:
+    def test_only_processes_just_the_named_videos(self, tmp_path):
+        files = _make_video_files(tmp_path, ["a.mp4", "b.mp4", "c.mp4"])
+        mocks = _base_patches()
+        result = _run(
+            ["--folder", str(tmp_path), "--only", str(files[0]), "--only", str(files[2])], mocks
+        )
+        assert result.exit_code == 0
+        processed = [c.args[0] for c in mocks["processor"].process.call_args_list]
+        assert processed == [files[0].resolve(), files[2].resolve()]
+
+    def test_without_only_everything_is_processed(self, tmp_path):
+        _make_video_files(tmp_path, ["a.mp4", "b.mp4"])
+        mocks = _base_patches()
+        _run(["--folder", str(tmp_path)], mocks)
+        assert mocks["processor"].process.call_count == 2
+
+    def test_only_skips_when_sidecar_exists(self, tmp_path):
+        files = _make_video_files(tmp_path, ["a.mp4"])
+        mocks = _base_patches(sidecar_exists_return=True)
+        result = _run(["--folder", str(tmp_path), "--only", str(files[0])], mocks)
+        assert result.exit_code == 0 and mocks["processor"].process.call_count == 0
+
+    def test_only_outside_folder_is_refused_before_any_work(self, tmp_path):
+        folder = tmp_path / "videos"
+        folder.mkdir()
+        outside = _make_video_files(tmp_path, ["x.mp4"])[0]
+        mocks = _base_patches()
+        result = _run(["--folder", str(folder), "--only", str(outside)], mocks)
+        assert result.exit_code == 1
+        assert f"--only {outside} is not a supported video inside {folder}" in result.output
+        mocks["ollama_client"].list.assert_not_called()
+        assert mocks["processor"].process.call_count == 0
+
+    def test_only_rejects_missing_and_unsupported_files(self, tmp_path):
+        note = tmp_path / "notes.txt"
+        note.write_text("x")
+        for bad in (tmp_path / "missing.mp4", note):
+            mocks = _base_patches()
+            result = _run(["--folder", str(tmp_path), "--only", str(bad)], mocks)
+            assert result.exit_code == 1 and "is not a supported video" in result.output
+
+    def test_only_accepts_files_in_subfolders(self, tmp_path):
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        video = _make_video_files(sub, ["a.mp4"])[0]
+        mocks = _base_patches()
+        assert _run(["--folder", str(tmp_path), "--only", str(video)], mocks).exit_code == 0
+        assert mocks["processor"].process.call_count == 1

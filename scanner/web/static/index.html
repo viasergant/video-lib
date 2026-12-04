@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video Library</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --line:#dfe3e8; --text:#1c2430; --muted:#657080; --accent:#2457d6; --ok:#17803d; --bad:#b42318; --warn:#9a6700; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:14px 22px; background:var(--card); border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:baseline; flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; }
+  header .path { color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+  main { max-width:1100px; margin:18px auto; padding:0 18px; display:grid; gap:16px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; }
+  h2 { font-size:15px; margin:0 0 10px; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-size:12px; color:var(--muted); font-weight:600; }
+  tr.row { cursor:pointer; } tr.row:hover { background:#f1f4fa; } tr.selected { background:#e8eefc; }
+  .num { text-align:right; white-space:nowrap; }
+  button { font:inherit; padding:6px 12px; border-radius:6px; border:1px solid var(--line); background:#fff; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
+  .badge { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; background:#eef0f3; }
+  .badge.analyzed { background:#dcf3e4; color:var(--ok); } .badge.failed { background:#fde4e1; color:var(--bad); }
+  .badge.analyzing { background:#e3ecff; color:var(--accent); } .badge.waiting { background:#fff1d6; color:var(--warn); }
+  .progress { height:8px; background:#e8ebf0; border-radius:4px; overflow:hidden; min-width:160px; flex:1; }
+  .progress > div { height:100%; background:var(--accent); width:0; transition:width .3s; }
+  .msg { color:var(--muted); } .msg.bad { color:var(--bad); } .msg.ok { color:var(--ok); }
+  select, textarea, input[type=text], input[type=number] { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:6px; width:100%; }
+  textarea { min-height:90px; resize:vertical; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin:8px 0; }
+  label { font-size:12px; color:var(--muted); display:block; margin-bottom:2px; }
+  pre { background:#f3f5f8; padding:10px; border-radius:6px; overflow:auto; max-height:320px; white-space:pre-wrap; word-break:break-word; }
+  video { width:100%; max-height:70vh; background:#000; border-radius:6px; }
+  .tabs button.on { background:#e8eefc; border-color:var(--accent); }
+  dialog { border:1px solid var(--line); border-radius:8px; max-width:420px; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Video Library</h1>
+  <span class="path" id="paths"></span>
+</header>
+<main>
+  <section id="videos-section">
+    <h2>Source videos</h2>
+    <div class="bar">
+      <button id="refresh">Refresh</button>
+      <button id="analyze" class="primary">Analyze</button>
+      <button id="cancel" class="hidden">Cancel</button>
+      <div class="progress" id="progress-wrap"><div id="progress"></div></div>
+      <span class="msg" id="job-msg"></span>
+    </div>
+    <div id="empty" class="msg hidden">No supported videos found in this folder.</div>
+    <table id="video-table">
+      <thead><tr><th>Name</th><th class="num">Size</th><th class="num">Length</th><th>State</th></tr></thead>
+      <tbody id="video-rows"></tbody>
+    </table>
+  </section>
+
+  <section id="details-section">
+    <h2>Analysis</h2>
+    <div id="details-empty" class="msg">Select a video to read its analysis.</div>
+    <div id="details" class="hidden">
+      <div class="bar"><strong id="d-name"></strong>
+        <span class="tabs"><button id="tab-parsed" class="on">Content</button> <button id="tab-raw">Raw sidecar</button></span>
+        <button id="analyze-one" class="hidden">Analyze this video</button></div>
+      <div id="d-message" class="msg"></div>
+      <div id="d-parsed" class="hidden">
+        <p id="d-description"></p>
+        <div class="msg" id="d-meta"></div>
+        <h3>Events</h3>
+        <table><thead><tr><th>Time</th><th>Type</th><th>Description</th></tr></thead><tbody id="d-events"></tbody></table>
+        <h3>Transcript</h3>
+        <table><thead><tr><th>From</th><th>To</th><th>Text</th></tr></thead><tbody id="d-transcript"></tbody></table>
+      </div>
+      <pre id="d-raw" class="hidden"></pre>
+    </div>
+  </section>
+
+  <section id="film-section">
+    <h2>Make a film</h2>
+    <div id="film-hint" class="msg hidden">Analyze videos first.</div>
+    <label for="scenario">Scenario</label>
+    <textarea id="scenario" maxlength="4000" placeholder="Describe the film you want, e.g. A warm 40-second family trip film: packing, the drive, happy moments."></textarea>
+    <div class="msg"><span id="count">0</span> / 4000</div>
+    <div class="grid">
+      <div><label for="target">Target length (seconds)</label><input id="target" type="number" min="1" step="1" value="60"></div>
+      <div><label for="maxparts">Maximum parts</label><input id="maxparts" type="number" min="1" max="100" step="1" value="12"></div>
+      <div><label for="filmname">Film name</label><input id="filmname" type="text" value="film.mp4" maxlength="100"></div>
+    </div>
+    <div class="bar">
+      <label style="margin:0"><input type="checkbox" id="planonly"> Plan only</label>
+      <button id="make" class="primary">Make film</button>
+      <span class="msg" id="film-msg"></span>
+    </div>
+    <div id="result" class="hidden">
+      <h3>Plan</h3>
+      <div class="msg" id="plan-title"></div>
+      <table><thead><tr><th>#</th><th>Video</th><th class="num">From</th><th class="num">To</th><th>Reason</th></tr></thead><tbody id="plan-rows"></tbody></table>
+      <div class="bar" style="margin-top:10px"><button id="build-plan" class="hidden">Build film from this plan</button></div>
+      <div id="player" class="hidden"><video id="video" controls preload="metadata"></video>
+        <div class="bar"><a id="download" href="#">Download</a></div></div>
+    </div>
+    <h3>Earlier films</h3>
+    <table><tbody id="films"></tbody></table>
+  </section>
+  <section id="clips-section">
+    <h2>Export clips for a video editor</h2>
+    <div class="msg">Cuts every part of a plan into its own numbered clip, so you can import the folder into your editor.</div>
+    <div class="grid">
+      <div><label for="clip-plan">Plan</label><select id="clip-plan"></select></div>
+      <div><label for="clip-folder">Folder (a name under the films folder, or a full path)</label><input id="clip-folder" type="text" maxlength="300" placeholder="trip-clips"></div>
+    </div>
+    <div class="bar">
+      <button id="export" class="primary">Export clips</button>
+      <div class="progress"><div id="clip-progress"></div></div>
+      <span class="msg" id="clip-msg"></span>
+    </div>
+    <div id="clip-result" class="hidden">
+      <div class="msg" id="clip-summary"></div>
+      <table><thead><tr><th>#</th><th>Clip</th><th>Source</th><th class="num">From</th><th class="num">To</th><th class="num">Length</th><th>State</th></tr></thead><tbody id="clip-rows"></tbody></table>
+    </div>
+  </section>
+</main>
+
+<dialog id="confirm">
+  <p id="confirm-text"></p>
+  <div class="bar"><button id="confirm-yes" class="primary">Overwrite</button> <button id="confirm-no">Cancel</button></div>
+</dialog>
+
+<script>
+"use strict";
+// The token comes from the address once, then is removed from the visible URL.
+const params = new URLSearchParams(location.search);
+const TOKEN = params.get("t") || sessionStorage.getItem("vl-token") || "";
+if (params.has("t")) { sessionStorage.setItem("vl-token", TOKEN); history.replaceState(null, "", location.pathname); }
+
+const $ = (id) => document.getElementById(id);
+let videos = [], selectedId = null, view = "parsed", lastJob = null, timer = null, shownResultFor = null;
+let pendingFilm = null, currentPlanName = null, pendingClips = null, shownClipFor = null, plans = [];
+
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method, headers: Object.assign({ "X-Token": TOKEN }, body ? { "Content-Type": "application/json" } : {}),
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* empty */ }
+  return { status: res.status, data };
+}
+function fmtSize(n) { const u = ["B","KB","MB","GB"]; let i = 0; while (n >= 1024 && i < 3) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + " " + u[i]; }
+function fmtTime(s) { if (s == null) return "?"; s = Math.round(s); const m = Math.floor(s/60); return m + ":" + String(s % 60).padStart(2, "0"); }
+function el(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }
+function setMsg(node, text, kind) { node.textContent = text || ""; node.className = "msg" + (kind ? " " + kind : ""); }
+
+function renderVideos() {
+  const body = $("video-rows"); body.replaceChildren();
+  $("empty").classList.toggle("hidden", videos.length > 0);
+  $("video-table").classList.toggle("hidden", videos.length === 0);
+  for (const v of videos) {
+    const tr = el("tr", null, "row" + (v.id === selectedId ? " selected" : ""));
+    tr.append(el("td", v.name), el("td", fmtSize(v.size_bytes), "num"), el("td", fmtTime(v.duration_seconds), "num"));
+    const state = el("td"); const badge = el("span", v.state.replace("_", " "), "badge " + v.state);
+    if (v.error) badge.title = v.error;
+    state.append(badge); if (v.error) state.append(el("div", v.error, "msg bad"));
+    tr.append(state);
+    tr.addEventListener("click", () => select(v.id));
+    body.append(tr);
+  }
+  const anyAnalyzed = videos.some((v) => v.state === "analyzed");
+  $("film-hint").classList.toggle("hidden", anyAnalyzed);
+  updateControls();
+}
+
+function running() { return lastJob && lastJob.state === "running"; }
+function updateControls() {
+  const busy = running();
+  const anyTodo = videos.some((v) => v.state === "not_analyzed" || v.state === "failed");
+  $("analyze").disabled = busy || !anyTodo;
+  $("cancel").classList.toggle("hidden", !busy);
+  const anyAnalyzed = videos.some((v) => v.state === "analyzed");
+  $("make").disabled = busy || !anyAnalyzed;
+  $("analyze-one").disabled = busy;
+  $("build-plan").disabled = busy;
+  $("export").disabled = busy || plans.length === 0;
+}
+
+async function loadVideos() {
+  const { status, data } = await api("GET", "/api/videos");
+  if (status !== 200) { setMsg($("job-msg"), (data && data.error) || "Cannot load videos", "bad"); return; }
+  videos = data.videos; $("paths").textContent = data.folder + "  →  films: " + data.output_dir;
+  renderVideos();
+}
+
+async function select(id) {
+  selectedId = id; renderVideos();
+  const v = videos.find((x) => x.id === id); if (!v) return;
+  $("details-empty").classList.add("hidden"); $("details").classList.remove("hidden");
+  $("d-name").textContent = v.name; setMsg($("d-message"), "");
+  $("analyze-one").classList.add("hidden");
+  const { status, data } = await api("GET", "/api/videos/" + encodeURIComponent(id) + "/sidecar");
+  if (selectedId !== id) return;
+  if (status === 404) { setMsg($("d-message"), "This video has not been analyzed yet."); $("analyze-one").classList.remove("hidden"); showTab(null); return; }
+  if (status !== 200) { setMsg($("d-message"), (data && data.error) || "Cannot read the analysis", "bad"); showTab(null); return; }
+  $("d-description").textContent = data.description;
+  $("d-meta").textContent = "Model: " + data.model + " · Analyzed at: " + data.analyzed_at;
+  const ev = $("d-events"); ev.replaceChildren();
+  for (const e of data.events) { const tr = el("tr"); tr.append(el("td", e.timestamp_formatted), el("td", e.type), el("td", e.description)); ev.append(tr); }
+  const tx = $("d-transcript"); tx.replaceChildren();
+  for (const s of data.transcript) { const tr = el("tr"); tr.append(el("td", fmtTime(s.start)), el("td", fmtTime(s.end)), el("td", s.text)); tx.append(tr); }
+  $("d-raw").textContent = data.raw; showTab(view);
+}
+function showTab(which) {
+  $("d-parsed").classList.toggle("hidden", which !== "parsed");
+  $("d-raw").classList.toggle("hidden", which !== "raw");
+  $("tab-parsed").classList.toggle("on", which === "parsed"); $("tab-raw").classList.toggle("on", which === "raw");
+}
+$("tab-parsed").addEventListener("click", () => { view = "parsed"; showTab(view); });
+$("tab-raw").addEventListener("click", () => { view = "raw"; showTab(view); });
+
+// ---- jobs --------------------------------------------------------------------
+async function pollJob() {
+  const { status, data } = await api("GET", "/api/job");
+  if (status !== 200) return;
+  const job = data.job, wasRunning = running(); lastJob = job;
+  renderJob(job);
+  if (job && job.kind === "analyze") await loadVideos(); else updateControls();
+  if (job && job.state === "running") { schedulePoll(); return; }
+  if (wasRunning) { await loadVideos(); if (job && job.kind === "film") await loadFilms(); }
+  if (job && job.kind === "clips" && shownClipFor !== job.id) { shownClipFor = job.id; showClipResult(job); }
+  if (job && job.kind === "film" && job.state === "succeeded" && shownResultFor !== job.id) { shownResultFor = job.id; await showResult(job.result); $("clips-section").scrollIntoView({ block: "nearest" }); }
+  updateControls();
+}
+function schedulePoll() { clearTimeout(timer); timer = setTimeout(pollJob, 1000); }
+
+function renderJob(job) {
+  const bar = $("progress"), msgA = $("job-msg"), msgF = $("film-msg");
+  if (!job) { bar.style.width = "0"; return; }
+  if (job.kind === "clips") {
+    const p = job.progress, running_ = job.state === "running";
+    $("clip-progress").style.width = p && p.total ? (100 * p.done / p.total) + "%" : "0";
+    setMsg($("clip-msg"), running_ ? "Cutting… " + (p ? p.done + " of " + p.total : "") : job.state.replaceAll("_", " ") + (job.message ? ": " + job.message : ""),
+      job.state === "succeeded" ? "ok" : (running_ ? "" : "bad"));
+    return;
+  }
+  const kind = job.state === "succeeded" ? "ok" : (job.state === "running" ? "" : "bad");
+  let text;
+  if (job.state === "running") text = job.kind === "analyze" ? "Analyzing… " + (job.progress ? job.progress.done + " of " + job.progress.total : "") : "Film: " + job.stage + "…";
+  else text = job.state.replaceAll("_", " ") + (job.message ? ": " + job.message : "");
+  if (job.kind === "analyze") {
+    const p = job.progress; bar.style.width = p && p.total ? (100 * p.done / p.total) + "%" : "0";
+    setMsg(msgA, text, kind);
+  } else {
+    bar.style.width = job.state === "running" ? (job.stage === "planning" ? "30%" : "70%") : (job.state === "succeeded" ? "100%" : "0");
+    setMsg(msgF, text, kind); setMsg(msgA, "");
+  }
+}
+
+$("refresh").addEventListener("click", loadVideos);
+$("analyze").addEventListener("click", async () => {
+  const { status, data } = await api("POST", "/api/analyze", {});
+  if (status === 202) { lastJob = data.job; renderJob(data.job); schedulePoll(); updateControls(); }
+  else setMsg($("job-msg"), (data && data.error) || "Cannot start", "bad");
+});
+$("analyze-one").addEventListener("click", async () => {
+  const { status, data } = await api("POST", "/api/analyze", { video: selectedId });
+  if (status === 202) { lastJob = data.job; renderJob(data.job); schedulePoll(); updateControls(); }
+  else setMsg($("d-message"), (data && data.error) || "Cannot start", "bad");
+});
+$("cancel").addEventListener("click", async () => { await api("POST", "/api/job/cancel", {}); pollJob(); });
+
+// ---- film ----------------------------------------------------------------------
+$("scenario").addEventListener("input", () => { $("count").textContent = $("scenario").value.length; });
+
+function filmBody(extra) {
+  return Object.assign({
+    scenario: $("scenario").value, target_seconds: Number($("target").value), max_parts: Number($("maxparts").value),
+    name: $("filmname").value.trim(), plan_only: $("planonly").checked,
+  }, extra || {});
+}
+async function startFilm(body, confirmed) {
+  if (confirmed) body.overwrite = true;
+  const { status, data } = await api("POST", "/api/film", body);
+  if (status === 202) { lastJob = data.job; shownResultFor = null; $("result").classList.add("hidden"); renderJob(data.job); schedulePoll(); updateControls(); return; }
+  if (status === 409 && data && data.error === "exists") {
+    pendingFilm = body; $("confirm-text").textContent = "These files already exist and will be overwritten: " + data.names.join(", ");
+    $("confirm").showModal(); return;
+  }
+  setMsg($("film-msg"), (data && data.error) || "Cannot start", "bad");
+}
+$("make").addEventListener("click", () => startFilm(filmBody(), false));
+$("build-plan").addEventListener("click", () => startFilm({ name: $("filmname").value.trim(), from_plan: currentPlanName }, false));
+$("confirm-yes").addEventListener("click", () => {
+  $("confirm").close();
+  if (pendingFilm) startFilm(pendingFilm, true);
+  if (pendingClips) startClips(pendingClips, true);
+  pendingFilm = null; pendingClips = null;
+});
+$("confirm-no").addEventListener("click", () => { $("confirm").close(); pendingFilm = null; pendingClips = null; });
+
+async function showResult(result) {
+  if (!result) return;
+  currentPlanName = result.plan_name;
+  const { status, data } = await api("GET", "/api/films/" + encodeURIComponent(result.plan_name) + "/plan");
+  $("result").classList.remove("hidden");
+  const rows = $("plan-rows"); rows.replaceChildren();
+  if (status === 200) {
+    $("plan-title").textContent = (data.title || "Plan") + " — " + result.parts + " parts, " + result.length_seconds + " s";
+    data.parts.forEach((p, i) => {
+      const tr = el("tr"); tr.append(el("td", String(i + 1)), el("td", p.source.split("/").pop()), el("td", fmtTime(p.start), "num"), el("td", fmtTime(p.end), "num"), el("td", p.reason || ""));
+      rows.append(tr);
+    });
+  }
+  if (result.plan_name) { selectPlan(result.plan_name); }
+  $("build-plan").classList.toggle("hidden", !!result.film_name);
+  $("player").classList.toggle("hidden", !result.film_name);
+  if (result.film_name) {
+    const url = "/films/" + encodeURIComponent(result.film_name) + "?t=" + encodeURIComponent(TOKEN) + "&v=" + Date.now();
+    $("video").src = url; $("download").href = url + "&download=1"; $("download").textContent = "Download " + result.film_name;
+  }
+}
+function selectPlan(name) {
+  if (![...$("clip-plan").options].some((o) => o.value === name)) {
+    const o = el("option", name); o.value = name; $("clip-plan").prepend(o);
+  }
+  $("clip-plan").value = name;
+  if (!$("clip-folder").value) $("clip-folder").value = name.replace(/\.plan\.json$/, "") + "-clips";
+}
+function fillPlans(names) {
+  const keep = $("clip-plan").value; plans = names;
+  const select = $("clip-plan"); select.replaceChildren();
+  for (const n of names) { const o = el("option", n); o.value = n; select.append(o); }
+  if (names.includes(keep)) select.value = keep;
+  updateControls();
+}
+async function startClips(body, confirmed) {
+  if (confirmed) body.overwrite = true;
+  const { status, data } = await api("POST", "/api/clips", body);
+  if (status === 202) { lastJob = data.job; shownClipFor = null; $("clip-result").classList.add("hidden"); renderJob(data.job); schedulePoll(); updateControls(); return; }
+  if (status === 409 && data && data.error === "exists") {
+    pendingClips = body; $("confirm-text").textContent = "These files already exist and will be replaced: " + data.names.join(", ");
+    $("confirm").showModal(); return;
+  }
+  setMsg($("clip-msg"), (data && data.error) || "Cannot start", "bad");
+}
+$("export").addEventListener("click", () => startClips({ plan_name: $("clip-plan").value, folder: $("clip-folder").value }, false));
+function showClipResult(job) {
+  const r = job.result; if (!r) return;
+  $("clip-result").classList.remove("hidden");
+  const written = r.clips.filter((c) => c.state === "done").length;
+  $("clip-summary").textContent = written + " of " + r.clips.length + " clips · " + fmtTime(r.total_seconds) + " · folder: " + r.folder;
+  const rows = $("clip-rows"); rows.replaceChildren();
+  for (const c of r.clips) {
+    const tr = el("tr");
+    const state = el("td"); state.append(el("span", c.state, "badge " + (c.state === "done" ? "analyzed" : c.state === "failed" ? "failed" : "waiting")));
+    if (c.error) state.append(el("div", c.error, "msg bad"));
+    tr.append(el("td", String(c.number)), el("td", c.name), el("td", c.source), el("td", fmtTime(c.start), "num"), el("td", fmtTime(c.end), "num"), el("td", fmtTime(c.length), "num"), state);
+    rows.append(tr);
+  }
+}
+async function loadFilms() {
+  const { status, data } = await api("GET", "/api/films"); if (status !== 200) return;
+  fillPlans(data.plans || []);
+  const body = $("films"); body.replaceChildren();
+  if (!data.films.length) { const tr = el("tr"); tr.append(el("td", "No films yet.", "msg")); body.append(tr); return; }
+  for (const f of data.films) {
+    const tr = el("tr"); tr.append(el("td", f.name), el("td", fmtSize(f.size_bytes), "num"));
+    const act = el("td"); const show = el("button", "Show");
+    show.addEventListener("click", () => showResult({ plan_name: f.plan_name, film_name: f.name, parts: "", length_seconds: "" }).then(() => { if (!f.plan_name) $("plan-rows").replaceChildren(); }));
+    act.append(show); tr.append(act); body.append(tr);
+  }
+}
+
+(async function init() {
+  if (!TOKEN) { setMsg($("job-msg"), "Open the page from the address printed by scan-ui (it contains the access token).", "bad"); return; }
+  await loadVideos(); await loadFilms(); await pollJob();
+})();
+</script>
+</body>
+</html>

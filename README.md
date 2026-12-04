@@ -212,6 +212,54 @@ Editing tips: change `start` and `end` (seconds) to trim a part, reorder or dele
 
 ---
 
+## Exporting clips for a video editor (`film-clips`)
+
+A finished film is one flat video. To keep the cuts adjustable in an editor (VN or any editor that imports plain video files), `film-clips` cuts every part of a plan (`<name>.plan.json`, written by `film`) into its own clip:
+
+```bash
+film-clips --plan ~/Documents/video_films/trip.plan.json --output-dir ~/Documents/trip-clips
+```
+
+The folder then holds `01_<video>.mp4`, `02_<video>.mp4` and so on, numbered in plan order, plus `clips.txt` (one line per clip: name, source video, start, end, length, reason). Import the folder into your editor and place the clips in file-name order.
+
+| Option | Meaning |
+|--------|---------|
+| `--plan` | The plan file to export (required) |
+| `--output-dir` | Folder for the clips; created when missing (required) |
+| `--folder` | Your source video folder; the export is refused when `--output-dir` is that folder or inside it |
+| `--force` | Replace clip files and `clips.txt` that already exist (nothing else in the folder is touched) |
+| `--verbose` | DEBUG logging |
+
+Clips are re-cut (not copied at the nearest keyframe), so each one starts and ends where the plan says, within 0.2 s. All clips of one export share one size (1080x1920 when most of the footage is upright, else 1920x1080), 30 fps, H.264 and AAC; clips without sound get silence. One clip failing does not stop the others: it is reported and the exit status is 1. Source videos are never changed. Exit status: 0 all clips written, 1 refused or at least one clip failed, 130 interrupted.
+
+In `scan-ui` the same thing is the **Export clips for a video editor** section: choose a plan (also plans made with **Plan only**), type a folder name (placed under the films folder) or a full path, press **Export clips**. It asks before replacing existing files, shows progress, can be cancelled, and lists the clips when done.
+
+## Managing everything from a web page (`scan-ui`)
+
+`scan-ui` starts a small page on your own computer that does what `scan` and `film` do, with buttons: it lists the videos in a folder, analyzes them (**Analyze**), shows each video's sidecar (readable view and raw JSON), and turns a scenario you type into a film (**Make film**, or **Plan only** to review the parts first).
+
+```bash
+scan-ui --folder ~/Documents/video
+```
+
+It prints `Video Library page: http://127.0.0.1:8765/?t=<token>` and opens it in your browser. Press Ctrl-C to stop.
+
+| Option | Meaning |
+|--------|---------|
+| `--folder` | Folder of source videos (required) |
+| `--output-dir` | Where films and plans are written. Default: `<folder>_films` next to the folder. Must not be inside the folder |
+| `--port` | Port on `127.0.0.1` (default 8765; `0` picks a free one) |
+| `--recursive` | Include sub-folders |
+| `--no-browser` | Print the address but do not open the browser |
+| `--verbose` | DEBUG logging |
+
+Notes:
+
+- The page uses the `claude-cli` backend, so you must be logged in with `claude auth login`.
+- Only one job (analyze or film) runs at a time. **Cancel** stops it and cleans up partial files.
+- The page listens on `127.0.0.1` only and requires the random token in the printed address; other computers and other web sites cannot use it.
+- `scan` also gained `--only PATH` (repeatable) to process just the named videos; the page uses it for "Analyze this video".
+
 ## Output Format
 
 For each video file `<name>.mp4` the scanner writes `<name>.mp4.json` in the same directory.
@@ -263,6 +311,7 @@ The scanner checks for an existing sidecar before processing each video. If `<na
 video-lib/
 ├── scan.py                        # Entry-point shim (python scan.py)
 ├── film.py                        # Entry-point shim (python film.py)
+├── web.py                         # Entry-point shim (python web.py)
 ├── pyproject.toml                 # Build config, dependencies, scripts
 ├── requirements.txt               # Pinned full dependency lockfile
 ├── scanner/
@@ -276,9 +325,17 @@ video-lib/
 │   │   ├── library.py             # Loads sidecars, builds the footage list
 │   │   ├── models.py              # FilmRequest, LibraryVideo, Part, EditPlan
 │   │   ├── plan_io.py             # Plan file read/write (atomic)
+│   │   ├── clips.py               # Cuts plan parts into separate clips + clips.txt
+│   │   ├── clips_cli.py           # Click CLI for `film-clips`
 │   │   ├── planner.py             # Planning request, answer parsing, length fitting
 │   │   ├── render.py              # ffmpeg filter graph and atomic render
 │   │   └── validation.py          # Part and build-time checks
+│   ├── web/                       # The scan-ui page
+│   │   ├── cli.py                 # Click CLI for `scan-ui`
+│   │   ├── server.py              # Local HTTP server, token/host checks, API routes
+│   │   ├── jobs.py                # Runs scan/film as child processes, progress, cancel
+│   │   ├── library.py             # Video list, sidecar view, films list
+│   │   └── static/index.html      # The page
 │   ├── analysis/
 │   │   ├── scene.py               # Scene-change detection via OpenCV
 │   │   ├── speech.py              # Speech transcription via faster-whisper + ffmpeg

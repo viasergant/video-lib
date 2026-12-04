@@ -37,6 +37,27 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _validate_only(only: tuple[Path, ...], folder: Path) -> list[Path]:
+    """Resolve ``--only`` values: each must be a supported video inside *folder*."""
+    root = folder.resolve()
+    chosen: list[Path] = []
+    for path in only:
+        resolved = path.resolve()
+        inside = resolved.is_relative_to(root)
+        if not (
+            inside
+            and resolved.is_file()
+            and resolved.suffix.lower() in SUPPORTED_EXTENSIONS
+        ):
+            click.echo(
+                f"ERROR: --only {path} is not a supported video inside {folder}",
+                err=True,
+            )
+            sys.exit(1)
+        if resolved not in chosen:
+            chosen.append(resolved)
+    return sorted(chosen)
+
 
 @click.command()
 @click.option(
@@ -104,6 +125,13 @@ logger = logging.getLogger(__name__)
     help="claude-cli backend: maximum frames sent to Claude per video.",
 )
 @click.option(
+    "--only",
+    "only",
+    multiple=True,
+    type=click.Path(path_type=Path),
+    help="Process only this video (repeatable); it must be a supported video inside --folder.",
+)
+@click.option(
     "--whisper-model",
     "whisper_model_name",
     default=WHISPER_MODEL,
@@ -132,12 +160,14 @@ def main(
     google_api_key: str | None,
     claude_batch_size: int,
     claude_max_frames: int,
+    only: tuple[Path, ...],
     whisper_model_name: str,
     workers: int,
     verbose: bool,
 ) -> None:
     """Scan a folder for video files and generate JSON sidecar analysis files."""
     setup_logging(verbose=verbose)
+    only_files = _validate_only(only, folder)
 
     # lazy imports so the module stays importable even when these heavy
     # optional packages are absent (e.g. during unit-test collection)
@@ -162,7 +192,9 @@ def main(
         analyzer: VisionAnalyzer = GeminiAnalyzer(
             client=gemini_client, model=effective_model
         )
-        logger.debug("Google Gemini backend configured with model '%s'", effective_model)
+        logger.debug(
+            "Google Gemini backend configured with model '%s'", effective_model
+        )
     elif vision_backend == "claude-cli":
         claude_alias = model or DEFAULT_CLAUDE_MODEL
         if not validate_claude_model(claude_alias):
@@ -210,8 +242,10 @@ def main(
 
     # Step 3: discover video files
     glob_fn = folder.rglob if recursive else folder.glob
-    video_files: list[Path] = sorted(
-        p for p in glob_fn("*") if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+    video_files: list[Path] = only_files or sorted(
+        p
+        for p in glob_fn("*")
+        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
     )
 
     if not video_files:
@@ -252,9 +286,7 @@ def main(
             logger.error("Failed to process %s", video_path, exc_info=True)
             failed += 1
 
-    click.echo(
-        f"Done. processed={processed}, skipped={skipped}, failed={failed}"
-    )
+    click.echo(f"Done. processed={processed}, skipped={skipped}, failed={failed}")
     if stopped_by_limit:
         click.echo(
             f"Stopped: Claude usage limit reached after {processed} completed video(s). "

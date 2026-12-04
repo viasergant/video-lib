@@ -29,10 +29,15 @@ dev = [
 [project.scripts]
 scan = "scanner.cli:main"
 film = "scanner.film.cli:main"
+film-clips = "scanner.film.clips_cli:main"
+scan-ui = "scanner.web.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["scanner*"]
+
+[tool.setuptools.package-data]
+"scanner.web" = ["static/*.html"]
 
 [tool.ruff]
 line-length = 100
